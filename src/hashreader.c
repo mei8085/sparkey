@@ -40,9 +40,49 @@ sparkey_returncode sparkey_hash_open(sparkey_hashreader **reader_ref, const char
   }
 
   reader->open_status = 0;
+  reader->fd = -1;
+  reader->data = NULL;
+  reader->data_len = 0;
+  // Initialize the embedded log reader so that a failed open can always be
+  // cleaned up safely.
+  reader->log.open_status = 0;
+  reader->log.fd = -1;
+  reader->log.data = NULL;
+  reader->log.data_len = 0;
 
-  TRY(sparkey_load_hashheader(&reader->header, hash_filename), free_reader);
-  TRY(sparkey_logreader_open_noalloc(&reader->log, log_filename), free_reader);
+  reader->fd = open(hash_filename, O_RDONLY);
+  if (reader->fd < 0) {
+    int e = errno;
+    returncode = sparkey_open_returncode(e);
+    goto free_reader;
+  }
+
+  TRY(sparkey_logreader_open_noalloc(&reader->log, log_filename), close_reader);
+
+  // Parse the header from the very file descriptor that will be mapped below.
+  // Doing so means a concurrent atomic replacement of hash_filename cannot
+  // make us read a header from one version of the file and the hash table
+  // from another.
+  {
+    int header_fd = dup(reader->fd);
+    if (header_fd < 0) {
+      returncode = sparkey_open_returncode(errno);
+      goto close_reader;
+    }
+    FILE *header_fp = fdopen(header_fd, "r");
+    if (header_fp == NULL) {
+      int e = errno;
+      close(header_fd);
+      returncode = sparkey_open_returncode(e);
+      goto close_reader;
+    }
+    returncode = sparkey_load_hashheader_fp(&reader->header, header_fp);
+    fclose(header_fp);
+    if (returncode != SPARKEY_SUCCESS) {
+      goto close_reader;
+    }
+  }
+
   if (reader->header.file_identifier != reader->log.header.file_identifier) {
     returncode = SPARKEY_FILE_IDENTIFIER_MISMATCH;
     goto close_reader;
@@ -60,17 +100,13 @@ sparkey_returncode sparkey_hash_open(sparkey_hashreader **reader_ref, const char
     goto close_reader;
   }
 
-  reader->fd = open(hash_filename, O_RDONLY);
-  if (reader->fd < 0) {
-    int e = errno;
-    returncode = sparkey_open_returncode(e);
-    goto close_reader;
-  }
-
   reader->data_len = reader->header.header_size + reader->header.hash_capacity * (reader->header.hash_size + reader->header.address_size);
 
   struct stat s;
-  stat(hash_filename, &s);
+  if (fstat(reader->fd, &s) < 0) {
+    returncode = sparkey_open_returncode(errno);
+    goto close_reader;
+  }
   if (reader->data_len > (uint64_t) s.st_size) {
     returncode = SPARKEY_HASH_TOO_SMALL;
     goto close_reader;
@@ -78,6 +114,7 @@ sparkey_returncode sparkey_hash_open(sparkey_hashreader **reader_ref, const char
 
   reader->data = mmap(NULL, reader->data_len, PROT_READ, MAP_SHARED, reader->fd, 0);
   if (reader->data == MAP_FAILED) {
+    reader->data = NULL;
     returncode = SPARKEY_MMAP_FAILED;
     goto close_reader;
   }
@@ -106,14 +143,16 @@ void sparkey_hash_close(sparkey_hashreader **reader_ref) {
 
   sparkey_logreader_close_nodealloc(&reader->log);
 
-  if (reader->open_status == MAGIC_VALUE_HASHREADER) {
+  if (reader->open_status == MAGIC_VALUE_HASHREADER || reader->fd >= 0) {
     reader->open_status = 0;
     if (reader->data != NULL) {
       munmap(reader->data, reader->data_len);
       reader->data = NULL;
     }
-    close(reader->fd);
-    reader->fd = -1;
+    if (reader->fd >= 0) {
+      close(reader->fd);
+      reader->fd = -1;
+    }
   }
 
   free(reader);

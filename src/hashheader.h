@@ -17,6 +17,7 @@
 #define SPARKEY_HASHHEADER_H_INCLUDED
 
 #include <stdint.h>
+#include <stdio.h>
 #include "endiantools.h"
 
 #include "sparkey.h"
@@ -59,6 +60,18 @@ typedef struct {
  * @returns an error code if it could not load the file.
  */
 sparkey_returncode sparkey_load_hashheader(sparkey_hashheader *header, const char *filename);
+
+/**
+ * Fills up a hashheader struct by reading from an already open FILE.
+ * The FILE is left open; the caller is responsible for closing it.
+ * This makes it possible to read the header and then map/read the rest of the
+ * data from the same underlying file, even if the file is being replaced at
+ * its path concurrently.
+ * @param header header struct to fill
+ * @param fp a FILE open for reading, positioned at the beginning of a hash file
+ * @returns an error code if it could not load the header.
+ */
+sparkey_returncode sparkey_load_hashheader_fp(sparkey_hashheader *header, FILE *fp);
 
 /**
  * Dumps a human readable representation of the header to stdout

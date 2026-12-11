@@ -54,13 +54,20 @@ static inline uint64_t read_vlq(uint8_t * array, uint64_t *position) {
 }
 
 sparkey_returncode sparkey_logreader_open_noalloc(sparkey_logreader *log, const char *filename) {
-  int fd = 0;
+  int fd = -1;
+  log->open_status = 0;
+  log->fd = -1;
+  log->data = NULL;
+  log->data_len = 0;
   sparkey_returncode returncode;
   TRY(sparkey_load_logheader(&log->header, filename), cleanup);
   log->data_len = log->header.data_end;
 
   struct stat s;
-  stat(filename, &s);
+  if (stat(filename, &s) < 0) {
+    returncode = sparkey_open_returncode(errno);
+    goto cleanup;
+  }
   if (log->data_len > (uint64_t) s.st_size) {
     returncode = SPARKEY_LOG_TOO_SMALL;
     goto cleanup;
@@ -75,6 +82,7 @@ sparkey_returncode sparkey_logreader_open_noalloc(sparkey_logreader *log, const 
 
   log->data = mmap(NULL, log->data_len, PROT_READ, MAP_SHARED, fd, 0);
   if (log->data == MAP_FAILED) {
+    log->data = NULL;
     returncode = SPARKEY_MMAP_FAILED;
     goto cleanup;
   }
@@ -83,7 +91,10 @@ sparkey_returncode sparkey_logreader_open_noalloc(sparkey_logreader *log, const 
   return SPARKEY_SUCCESS;
 
 cleanup:
-  if (fd > 0) close(fd);
+  if (fd >= 0) {
+    close(fd);
+    log->fd = -1;
+  }
   return returncode;
 }
 

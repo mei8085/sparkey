@@ -71,36 +71,40 @@ typedef sparkey_returncode (*loader)(sparkey_logheader *header, FILE *fp);
 static loader loaders[1] = { logheader_version0 };
 
 sparkey_returncode sparkey_load_logheader(sparkey_logheader *header, const char *filename) {
+  sparkey_returncode returncode;
   FILE *fp = fopen(filename, "r");
   if (fp == NULL) {
     return sparkey_open_returncode(errno);
   }
 
   uint32_t tmp;
-  RETHROW(fread_little_endian32(fp, &tmp));
+  TRY(fread_little_endian32(fp, &tmp), cleanup);
   if (tmp != LOG_MAGIC_NUMBER) {
-    fclose(fp);
-    return SPARKEY_WRONG_LOG_MAGIC_NUMBER;
+    returncode = SPARKEY_WRONG_LOG_MAGIC_NUMBER;
+    goto cleanup;
   }
-  RETHROW(fread_little_endian32(fp, &header->major_version));
+  TRY(fread_little_endian32(fp, &header->major_version), cleanup);
   if (header->major_version != LOG_MAJOR_VERSION) {
-    fclose(fp);
-    return SPARKEY_WRONG_LOG_MAJOR_VERSION;
+    returncode = SPARKEY_WRONG_LOG_MAJOR_VERSION;
+    goto cleanup;
   }
-  RETHROW(fread_little_endian32(fp, &header->minor_version));
+  TRY(fread_little_endian32(fp, &header->minor_version), cleanup);
   if (header->minor_version > LOG_MINOR_VERSION) {
-    fclose(fp);
-    return SPARKEY_UNSUPPORTED_LOG_MINOR_VERSION;
+    returncode = SPARKEY_UNSUPPORTED_LOG_MINOR_VERSION;
+    goto cleanup;
   }
   int version = header->minor_version;
   loader l = loaders[version];
   if (l == NULL) {
-    fclose(fp);
-    return SPARKEY_INTERNAL_ERROR;
+    returncode = SPARKEY_INTERNAL_ERROR;
+    goto cleanup;
   }
-  sparkey_returncode x = (*l)(header, fp);
+  TRY((*l)(header, fp), cleanup);
+  returncode = SPARKEY_SUCCESS;
+
+cleanup:
   fclose(fp);
-  return x;
+  return returncode;
 }
 
 sparkey_returncode write_logheader(int fd, sparkey_logheader *header) {

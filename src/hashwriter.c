@@ -17,9 +17,11 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <sys/mman.h>
 
 #include "sparkey.h"
@@ -287,10 +289,18 @@ static sparkey_returncode read_fully(int fd, uint8_t *buf, size_t count) {
   while (count > 0) {
     ssize_t actual_read = read(fd, buf, count);
     if (actual_read < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
       fprintf(stderr, "read_fully():%d bug: actual_read = %"PRIu64", errno = %d\n", __LINE__, (uint64_t)actual_read, errno);
       return SPARKEY_INTERNAL_ERROR;
     }
+    if (actual_read == 0) {
+      fprintf(stderr, "read_fully():%d bug: unexpected end of file\n", __LINE__);
+      return SPARKEY_UNEXPECTED_EOF;
+    }
     count -= actual_read;
+    buf += actual_read;
   }
   return SPARKEY_SUCCESS;
 }
@@ -313,6 +323,7 @@ static sparkey_returncode hash_copy(uint8_t *hashtable, uint8_t *buf, size_t buf
 }
 
 static sparkey_returncode fill_hash(uint8_t *hashtable, const char *hash_filename, sparkey_hashheader *old_header, sparkey_hashheader *new_header) {
+  sparkey_returncode returncode = SPARKEY_SUCCESS;
   int fd = open(hash_filename, O_RDONLY);
   if (fd < 0) {
     return sparkey_open_returncode(errno);
@@ -325,20 +336,20 @@ static sparkey_returncode fill_hash(uint8_t *hashtable, const char *hash_filenam
   uint8_t *buf = malloc(buffer_size);
   if (buf == NULL) {
     fprintf(stderr, "fill_hash():%d bug: could not malloc %"PRIu64" bytes\n", __LINE__, buffer_size);
+    close(fd);
     return SPARKEY_INTERNAL_ERROR;
   }
 
-  sparkey_returncode returncode = SPARKEY_SUCCESS;
   uint64_t remaining = old_header->hash_capacity * slot_size;
   while (buffer_size <= remaining) {
-    TRY(read_fully(fd, buf, buffer_size), free);
-    TRY(hash_copy(hashtable, buf, buffer_size, old_header, new_header), free);
+    TRY(read_fully(fd, buf, buffer_size), cleanup);
+    TRY(hash_copy(hashtable, buf, buffer_size, old_header, new_header), cleanup);
     remaining -= buffer_size;
   }
-  TRY(read_fully(fd, buf, remaining), free);
-  TRY(hash_copy(hashtable, buf, remaining, old_header, new_header), free);
+  TRY(read_fully(fd, buf, remaining), cleanup);
+  TRY(hash_copy(hashtable, buf, remaining, old_header, new_header), cleanup);
 
-free:
+cleanup:
   free(buf);
   if (close(fd) < 0) {
     if (returncode == SPARKEY_SUCCESS) {
@@ -347,6 +358,78 @@ free:
     }
   }
 
+  return returncode;
+}
+
+/*
+ * Publish a fully written hash file at its final path atomically.
+ *
+ * The new hash table is first written to a uniquely named temporary file in
+ * the same directory as hash_filename. Once the contents are complete the
+ * file is renamed over hash_filename with rename(2), which is atomic on
+ * POSIX filesystems. Consequently:
+ *   - a reader that opens hash_filename at any point during the rebuild sees
+ *     either the complete old index or the complete new index, never a
+ *     missing or partially written one;
+ *   - if the rebuild is interrupted before the rename, the temporary file is
+ *     discarded and the previously published index is left untouched.
+ * Readers that already have the old index open keep reading it through their
+ * existing file descriptor, which is unaffected by the rename.
+ */
+static sparkey_returncode publish_hash_file(const char *hash_filename, sparkey_hashheader *header, const uint8_t *hashtable, size_t hashsize) {
+  sparkey_returncode returncode = SPARKEY_SUCCESS;
+  int fd = -1;
+  char *tmp_filename = NULL;
+  int have_tmp = 0;
+
+  // Build the temporary filename in the same directory as the target so that
+  // rename() does not cross a filesystem boundary.
+  size_t len = strlen(hash_filename);
+  tmp_filename = malloc(len + sizeof(".tmp.XXXXXX"));
+  if (tmp_filename == NULL) {
+    return SPARKEY_INTERNAL_ERROR;
+  }
+  memcpy(tmp_filename, hash_filename, len);
+  memcpy(tmp_filename + len, ".tmp.XXXXXX", sizeof(".tmp.XXXXXX"));
+
+  fd = mkstemp(tmp_filename);
+  if (fd < 0) {
+    returncode = sparkey_create_returncode(errno);
+    goto cleanup;
+  }
+  have_tmp = 1;
+
+  // mkstemp creates the file with mode 0600. Match the 0644 permission that
+  // is used for newly created sparkey files elsewhere.
+  if (fchmod(fd, 00644) < 0) {
+    returncode = sparkey_create_returncode(errno);
+    goto cleanup;
+  }
+
+  TRY(write_hashheader(fd, header), cleanup);
+  TRY(write_full(fd, (uint8_t *) hashtable, hashsize), cleanup);
+
+  // Make the complete contents durable before publishing them under the final
+  // name, so that a crash after the rename can never expose a truncated file.
+  if (fsync(fd) < 0) {
+    returncode = SPARKEY_INTERNAL_ERROR;
+    goto cleanup;
+  }
+
+  if (rename(tmp_filename, hash_filename) < 0) {
+    returncode = sparkey_create_returncode(errno);
+    goto cleanup;
+  }
+  have_tmp = 0;
+
+cleanup:
+  if (fd >= 0 && close(fd) < 0 && returncode == SPARKEY_SUCCESS) {
+    returncode = SPARKEY_INTERNAL_ERROR;
+  }
+  if (have_tmp) {
+    unlink(tmp_filename);
+  }
+  free(tmp_filename);
   return returncode;
 }
 
@@ -486,25 +569,16 @@ normal_exit:
 
   calculate_max_displacement(&hash_header, hashtable);
 
-  // Try removing it first, to avoid overwriting existing files that readers may be using.
-  if (remove(hash_filename) < 0) {
-    int e = errno;
-    if (e != ENOENT) {
-      returncode = sparkey_remove_returncode(e);
-      goto free_hashtable;
-    }
-  }
-  int fd = creat(hash_filename, 00644);
   hash_header.major_version = HASH_MAJOR_VERSION;
   hash_header.minor_version = HASH_MINOR_VERSION;
   hash_header.file_identifier = log_header.file_identifier;
   hash_header.data_end = log_header.data_end;
 
-  TRY(write_hashheader(fd, &hash_header), close_hash);
-  TRY(write_full(fd, hashtable, hashsize), close_hash);
-
-close_hash:
-  close(fd);
+  // Publish the new hash table atomically: it is written to a temporary file
+  // and renamed into place, so concurrent readers always see either the old
+  // complete index or the new complete index, and an interrupted rebuild
+  // leaves the previously published index in place.
+  TRY(publish_hash_file(hash_filename, &hash_header, hashtable, hashsize), free_hashtable);
 
 free_hashtable:
   free(hashtable);
