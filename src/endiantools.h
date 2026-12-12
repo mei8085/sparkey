@@ -38,6 +38,14 @@ typedef union {
 sparkey_returncode write_full(int fd, uint8_t *buf, size_t count);
 
 /**
+ * Like write_full, but reports how many bytes were successfully written
+ * before a failure. On SPARKEY_SUCCESS *written_out (when non-NULL) equals
+ * count. On error it is the number of bytes accepted by the kernel before
+ * the failing write, which is needed to recover a prefix after ENOSPC/EDQUOT.
+ */
+sparkey_returncode write_full_counted(int fd, uint8_t *buf, size_t count, size_t *written_out);
+
+/**
  * Write a 32 bit value to buf in little endian.
  * @param buf buf to write to. Must be at least 4 bytes long.
  * @param value the value to write.

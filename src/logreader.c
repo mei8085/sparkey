@@ -37,30 +37,57 @@ static inline uint64_t min64(uint64_t a, uint64_t b) {
   return b;
 }
 
-static inline uint64_t read_vlq(uint8_t * array, uint64_t *position) {
+/*
+ * Decode a VLQ at *position within a buffer of array_len bytes. Unlike the
+ * old unbounded reader this never reads past the end of the mapped/packed
+ * region and rejects encodings longer than a uint64 can hold.
+ */
+static sparkey_returncode read_vlq_bounded(const uint8_t *array, uint64_t array_len,
+                                           uint64_t *position, uint64_t *value) {
   uint64_t res = 0;
   uint64_t shift = 0;
-  uint64_t tmp, tmp2;
   while (1) {
-    tmp = array[(*position)++];
-    tmp2 = tmp & 0x7f;
+    if (*position >= array_len || shift >= 64) {
+      return SPARKEY_UNEXPECTED_EOF;
+    }
+    uint8_t tmp = array[*position];
+    (*position)++;
+    uint64_t tmp2 = tmp & 0x7f;
     if (tmp == tmp2) {
-      return res | tmp << shift;
+      *value = res | ((uint64_t) tmp << shift);
+      return SPARKEY_SUCCESS;
     }
     res |= tmp2 << shift;
     shift += 7;
   }
-  return res;
+}
+
+/*
+ * Legacy unbounded VLQ reader with the original signature. It is retained for
+ * the internal VLQ unit test (src/testvlq.c includes logreader.c directly);
+ * all production parsing paths use read_vlq_bounded with a real limit.
+ */
+static inline uint64_t read_vlq(uint8_t *array, uint64_t *position) {
+  uint64_t value = 0;
+  (void) read_vlq_bounded(array, UINT64_MAX, position, &value);
+  return value;
 }
 
 sparkey_returncode sparkey_logreader_open_noalloc(sparkey_logreader *log, const char *filename) {
-  int fd = 0;
+  int fd = -1;
   sparkey_returncode returncode;
+  log->open_status = 0;
+  log->fd = -1;
+  log->data = NULL;
+  log->data_len = 0;
   TRY(sparkey_load_logheader(&log->header, filename), cleanup);
   log->data_len = log->header.data_end;
 
   struct stat s;
-  stat(filename, &s);
+  if (stat(filename, &s) < 0) {
+    returncode = sparkey_open_returncode(errno);
+    goto cleanup;
+  }
   if (log->data_len > (uint64_t) s.st_size) {
     returncode = SPARKEY_LOG_TOO_SMALL;
     goto cleanup;
@@ -83,7 +110,10 @@ sparkey_returncode sparkey_logreader_open_noalloc(sparkey_logreader *log, const 
   return SPARKEY_SUCCESS;
 
 cleanup:
-  if (fd > 0) close(fd);
+  if (fd >= 0) {
+    close(fd);
+    log->fd = -1;
+  }
   return returncode;
 }
 
@@ -208,9 +238,18 @@ static sparkey_returncode seekblock(sparkey_logiter *iter, sparkey_logreader *lo
   }
   if (sparkey_uses_compressor(log->header.compression_type)) {
     uint64_t pos = position;
-    // TODO: assert that we're not reading > uint32_t
-    uint32_t compressed_size = read_vlq(log->data, &pos);
+    uint64_t compressed_size_u64 = 0;
+    RETHROW(read_vlq_bounded(log->data, log->data_len, &pos, &compressed_size_u64));
+    if (compressed_size_u64 > UINT32_MAX) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
+    uint32_t compressed_size = (uint32_t) compressed_size_u64;
     uint64_t next_pos = pos + compressed_size;
+    /* The whole frame (VLQ + compressed payload) must lie inside the
+     * published region. A frame crossing data_end is a torn/corrupt log. */
+    if (compressed_size > log->data_len - pos || next_pos > log->data_len) {
+      return SPARKEY_UNEXPECTED_EOF;
+    }
     uint32_t uncompressed_size = log->header.compression_block_size;
 
     sparkey_returncode ret = sparkey_compressors[log->header.compression_type].decompress(
@@ -263,7 +302,12 @@ static sparkey_returncode ensure_available(sparkey_logiter *iter, sparkey_logrea
 static sparkey_returncode skip(sparkey_logiter *iter, sparkey_logreader *log, uint64_t len) {
   while (len > 0) {
     RETHROW(ensure_available(iter, log));
-    uint64_t m = min64(len, iter->block_len - iter->block_offset);
+    uint64_t available = iter->block_len - iter->block_offset;
+    if (available == 0) {
+      /* The requested bytes cross the published boundary; never spin. */
+      return SPARKEY_UNEXPECTED_EOF;
+    }
+    uint64_t m = min64(len, available);
     len -= m;
     iter->block_offset += m;
   }
@@ -308,8 +352,19 @@ sparkey_returncode sparkey_logiter_next(sparkey_logiter *iter, sparkey_logreader
 
   iter->entry_count++;
 
-  uint64_t a = read_vlq(iter->compression_buf, &iter->block_offset);
-  uint64_t b = read_vlq(iter->compression_buf, &iter->block_offset);
+  uint64_t vlq_limit;
+  if (log->header.compression_type == SPARKEY_COMPRESSION_NONE) {
+    /* compression_buf points into the mmap at block_position; the published
+     * region ends at header.data_end (== log->data_len). */
+    vlq_limit = log->data_len - iter->block_position;
+  } else {
+    vlq_limit = iter->block_len;
+  }
+
+  uint64_t a = 0;
+  uint64_t b = 0;
+  RETHROW(read_vlq_bounded(iter->compression_buf, vlq_limit, &iter->block_offset, &a));
+  RETHROW(read_vlq_bounded(iter->compression_buf, vlq_limit, &iter->block_offset, &b));
   if (a == 0) {
     iter->keylen = iter->key_remaining = b;
     iter->valuelen = iter->value_remaining = 0;
@@ -318,6 +373,17 @@ sparkey_returncode sparkey_logiter_next(sparkey_logiter *iter, sparkey_logreader
     iter->keylen = iter->key_remaining = a - 1;
     iter->valuelen = iter->value_remaining = b;
     iter->type = SPARKEY_ENTRY_PUT;
+  }
+
+  if (log->header.compression_type == SPARKEY_COMPRESSION_NONE) {
+    /* Reject records whose header + key + value cross the persistent publish
+     * boundary instead of parsing garbage or looping in skip(). */
+    uint64_t region_left = log->data_len - iter->block_position;
+    if (iter->block_offset > region_left ||
+        iter->keylen > region_left - iter->block_offset ||
+        iter->valuelen > region_left - iter->block_offset - iter->keylen) {
+      return SPARKEY_UNEXPECTED_EOF;
+    }
   }
 
   iter->entry_block_position = iter->block_position;
@@ -359,7 +425,11 @@ static sparkey_returncode sparkey_logiter_chunk(sparkey_logiter *iter, sparkey_l
 
   if (*var > 0) {
     RETHROW(ensure_available(iter, log));
-    uint64_t m = min64(*var, iter->block_len - iter->block_offset);
+    uint64_t available = iter->block_len - iter->block_offset;
+    if (available == 0) {
+      return SPARKEY_UNEXPECTED_EOF;
+    }
+    uint64_t m = min64(*var, available);
     m = min64(maxlen, m);
     *len = m;
     *res = &iter->compression_buf[iter->block_offset];

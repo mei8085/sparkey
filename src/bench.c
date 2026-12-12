@@ -38,8 +38,8 @@ static void rm_rec(const char *dir) {
   if (tmpd != NULL) {
     struct dirent *d;
     while ((d = readdir(tmpd))) {
-      char subdir[100];
-      sprintf(subdir, "%s/%s", dir, d->d_name);
+      char subdir[4096];
+      snprintf(subdir, sizeof(subdir), "%s/%s", dir, d->d_name);
       if(strcmp(d->d_name, ".") &&
          strcmp(d->d_name, "..")) {
         if (d->d_type == DT_DIR) {
@@ -78,8 +78,8 @@ static size_t file_size_rec(const char *dir) {
     if (tmpd != NULL) {
       struct dirent *d;
       while ((d = readdir(tmpd))) {
-        char subdir[100];
-        sprintf(subdir, "%s/%s", dir, d->d_name);
+        char subdir[4096];
+        snprintf(subdir, sizeof(subdir), "%s/%s", dir, d->d_name);
         if(strcmp(d->d_name, ".") &&
            strcmp(d->d_name, "..")) {
           sum += file_size_rec(subdir);

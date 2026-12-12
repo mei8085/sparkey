@@ -32,23 +32,63 @@
 #include "endiantools.h"
 #include "sparkey.h"
 
+static sparkey_returncode write_errno_returncode(int e, uint64_t actual, uint64_t wanted) {
+  switch (e) {
+  case EINTR:
+  case EAGAIN:
+    /* Callers retry via write_full loop; this is only reached for a fatal
+     * mapping when used outside the retry loop. */
+    return SPARKEY_INTERNAL_ERROR;
+  case ENOSPC:
+  case EDQUOT:
+    /* Both "no space left on device" and "disk quota exceeded" mean that the
+     * append cannot be completed right now. */
+    return SPARKEY_OUT_OF_DISK;
+  case EFBIG: return SPARKEY_FILE_SIZE_EXCEEDED;
+  case EBADF: return SPARKEY_FILE_CLOSED;
+  default:
+    fprintf(stderr, "_write_full():%d bug: actual_written = %"PRIu64", wanted = %"PRIu64", errno = %d\n",
+            __LINE__, (uint64_t) actual, (uint64_t) wanted, e);
+    return SPARKEY_INTERNAL_ERROR;
+  }
+}
+
 static sparkey_returncode _write_full(int fd, uint8_t *buf, size_t count) {
   while (count > 0) {
     ssize_t actual = write(fd, buf, count);
     if (actual < 0) {
-      switch (errno) {
-      case EINTR:
-      case EAGAIN: continue;
-      case ENOSPC: return SPARKEY_OUT_OF_DISK;
-      case EFBIG: return SPARKEY_FILE_SIZE_EXCEEDED;
-      case EBADF: return SPARKEY_FILE_CLOSED;
-      default:
-        fprintf(stderr, "_write_full():%d bug: actual_written = %"PRIu64", wanted = %"PRIu64", errno = %d\n", __LINE__, (uint64_t)actual, (uint64_t)count, errno);
-        return SPARKEY_INTERNAL_ERROR;
+      int e = errno;
+      if (e == EINTR || e == EAGAIN) {
+        continue;
       }
+      return write_errno_returncode(e, 0, count);
     }
-    count -= actual;
+    count -= (size_t) actual;
     buf += actual;
+  }
+  return SPARKEY_SUCCESS;
+}
+
+sparkey_returncode write_full_counted(int fd, uint8_t *buf, size_t count, size_t *written_out) {
+  size_t written = 0;
+  while (count > 0) {
+    ssize_t actual = write(fd, buf, count);
+    if (actual < 0) {
+      int e = errno;
+      if (e == EINTR || e == EAGAIN) {
+        continue;
+      }
+      if (written_out != NULL) {
+        *written_out = written;
+      }
+      return write_errno_returncode(e, (uint64_t) written, (uint64_t) count + written);
+    }
+    written += (size_t) actual;
+    count -= (size_t) actual;
+    buf += actual;
+  }
+  if (written_out != NULL) {
+    *written_out = written;
   }
   return SPARKEY_SUCCESS;
 }

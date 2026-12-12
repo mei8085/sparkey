@@ -42,6 +42,14 @@ uint64_t buf_used(sparkey_buf *buf);
 
 sparkey_returncode buf_flushfile(sparkey_buf *buf, int fd);
 
+/**
+ * Flushes the used portion of buf to fd, reporting the number of bytes that
+ * were actually written. On success the buffer is reset and *written equals
+ * buf_used(buf). On failure the buffer contents are left untouched and
+ * *written is the number of bytes that reached the file before the error.
+ */
+sparkey_returncode buf_flushfile_counted(sparkey_buf *buf, int fd, uint64_t *written);
+
 sparkey_returncode buf_add(sparkey_buf *buf, int fd, const uint8_t *data, ptrdiff_t len);
 
 #endif

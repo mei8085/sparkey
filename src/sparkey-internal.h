@@ -70,6 +70,27 @@ struct sparkey_logwriter {
   int flushed;
 
   int entry_count;
+
+  /* Sticky failure state. Once any write/publish operation fails, the writer
+   * is poisoned: further flush/put/delete calls return the original error and
+   * the buffered bytes are never retried at a shifted file offset. */
+  sparkey_returncode error;
+
+  /* Number of bytes in the uncompressed logical record stream that belong to
+   * records whose put/delete call completed successfully. This is the exact
+   * length of the ordered, confirmed prefix. */
+  uint64_t clean_stream_end;
+
+  /* For SPARKEY_COMPRESSION_NONE: stream offset (relative to LOG_HEADER_SIZE)
+   * of the first byte held in file_buf, and how many stream bytes have been
+   * accepted by the kernel writes so far (including a partial write of the
+   * buffer currently being flushed). */
+  uint64_t file_buf_base;
+  uint64_t disk_stream_end;
+
+  /* Header state last successfully written to disk by a flush/create. Used to
+   * restore a coherent publish boundary when a failed writer is closed. */
+  sparkey_logheader committed_header;
 };
 
 struct sparkey_hashreader {

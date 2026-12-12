@@ -57,6 +57,18 @@ sparkey_returncode buf_flushfile(sparkey_buf *buf, int fd) {
   return SPARKEY_SUCCESS;
 }
 
+sparkey_returncode buf_flushfile_counted(sparkey_buf *buf, int fd, uint64_t *written) {
+  size_t actual = 0;
+  sparkey_returncode rc = write_full_counted(fd, buf->start, (size_t) buf_used(buf), &actual);
+  if (written != NULL) {
+    *written = (uint64_t) actual;
+  }
+  if (rc == SPARKEY_SUCCESS) {
+    buf->cur = buf->start;
+  }
+  return rc;
+}
+
 sparkey_returncode buf_add(sparkey_buf *buf, int fd, const uint8_t *data, ptrdiff_t len) {
   while (1) {
     ptrdiff_t remaining = buf_remaining(buf);
