@@ -37,6 +37,37 @@ static inline uint64_t min64(uint64_t a, uint64_t b) {
   return b;
 }
 
+/*
+ * Reads a variable length quantity without ever reading past 'end' (exclusive)
+ * of the supplied array. Returns SPARKEY_LOG_HEADER_CORRUPT on a truncated or
+ * overlong encoding instead of walking out of the mapped, published range.
+ */
+static sparkey_returncode read_vlq_bounded(uint8_t *array, uint64_t *position, uint64_t end, uint64_t *result) {
+  uint64_t res = 0;
+  uint64_t shift = 0;
+  while (1) {
+    if (*position >= end) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
+    uint64_t tmp = array[*position];
+    (*position)++;
+    uint64_t tmp2 = tmp & 0x7f;
+    if (tmp == tmp2) {
+      *result = res | (tmp2 << shift);
+      return SPARKEY_SUCCESS;
+    }
+    res |= tmp2 << shift;
+    shift += 7;
+    if (shift > 63) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
+  }
+}
+
+/*
+ * Unbounded variant retained for the low level unit test (testvlq.c includes
+ * this file directly). Production iteration always uses read_vlq_bounded.
+ */
 static inline uint64_t read_vlq(uint8_t * array, uint64_t *position) {
   uint64_t res = 0;
   uint64_t shift = 0;
@@ -50,7 +81,6 @@ static inline uint64_t read_vlq(uint8_t * array, uint64_t *position) {
     res |= tmp2 << shift;
     shift += 7;
   }
-  return res;
 }
 
 sparkey_returncode sparkey_logreader_open_noalloc(sparkey_logreader *log, const char *filename) {
@@ -207,10 +237,24 @@ static sparkey_returncode seekblock(sparkey_logiter *iter, sparkey_logreader *lo
     return SPARKEY_SUCCESS;
   }
   if (sparkey_uses_compressor(log->header.compression_type)) {
+    /* Every referenced block must lie fully inside the published data range. */
+    if (position < log->header.header_size || position >= log->header.data_end) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
     uint64_t pos = position;
     // TODO: assert that we're not reading > uint32_t
-    uint32_t compressed_size = read_vlq(log->data, &pos);
+    uint32_t compressed_size;
+    uint64_t raw_size;
+    RETHROW(read_vlq_bounded(log->data, &pos, log->data_len, &raw_size));
+    if (raw_size > UINT32_MAX) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
+    compressed_size = (uint32_t) raw_size;
+
     uint64_t next_pos = pos + compressed_size;
+    if (next_pos > log->data_len || next_pos > log->header.data_end) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
     uint32_t uncompressed_size = log->header.compression_block_size;
 
     sparkey_returncode ret = sparkey_compressors[log->header.compression_type].decompress(
@@ -223,6 +267,9 @@ static sparkey_returncode seekblock(sparkey_logiter *iter, sparkey_logreader *lo
     iter->next_block_position = next_pos;
     iter->block_len = uncompressed_size;
   } else {
+    if (position < log->header.header_size || position > log->header.data_end) {
+      return SPARKEY_LOG_HEADER_CORRUPT;
+    }
     iter->compression_buf = &log->data[position];
     iter->block_position = position;
     iter->next_block_position = log->header.data_end;
@@ -308,8 +355,10 @@ sparkey_returncode sparkey_logiter_next(sparkey_logiter *iter, sparkey_logreader
 
   iter->entry_count++;
 
-  uint64_t a = read_vlq(iter->compression_buf, &iter->block_offset);
-  uint64_t b = read_vlq(iter->compression_buf, &iter->block_offset);
+  uint64_t a;
+  uint64_t b;
+  RETHROW(read_vlq_bounded(iter->compression_buf, &iter->block_offset, iter->block_len, &a));
+  RETHROW(read_vlq_bounded(iter->compression_buf, &iter->block_offset, iter->block_len, &b));
   if (a == 0) {
     iter->keylen = iter->key_remaining = b;
     iter->valuelen = iter->value_remaining = 0;

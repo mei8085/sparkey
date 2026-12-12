@@ -70,6 +70,12 @@ struct sparkey_logwriter {
   int flushed;
 
   int entry_count;
+
+  /*
+   * Nonzero when the on-disk header uses the minor version 1 dual shadow slot
+   * scheme. Legacy minor version 0 logs keep using the in place rewrite path.
+   */
+  int dual_slot;
 };
 
 struct sparkey_hashreader {

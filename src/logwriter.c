@@ -52,6 +52,7 @@ static sparkey_returncode assert_writer_open(sparkey_logwriter *log) {
 sparkey_returncode sparkey_logwriter_create(sparkey_logwriter **log_ref, const char *filename, sparkey_compression_type compression_type, int compression_block_size) {
   sparkey_returncode returncode;
   int fd = 0;
+  off_t pos;
   sparkey_logwriter *l = malloc(sizeof(sparkey_logwriter));
   if (l == NULL) {
     TRY(SPARKEY_INTERNAL_ERROR, error);
@@ -98,9 +99,18 @@ sparkey_returncode sparkey_logwriter_create(sparkey_logwriter **log_ref, const c
   l->header.max_entries_per_block = 0;
   l->header.max_key_len = 0;
   l->header.max_value_len = 0;
+  l->header.header_size = LOG_HEADER_SIZE;
+  l->header.sequence = 0;
+  l->header.active_slot = 0;
+  l->dual_slot = 1;
 
-  TRY(write_logheader(fd, &l->header), error);
-  off_t pos = lseek(fd, 0, SEEK_CUR);
+  /*
+   * Write the initial committed snapshot into both shadow slots so a reader
+   * always finds a valid slot even if creation is interrupted. pwrite does not
+   * move the file offset, so position the writer explicitly past the header.
+   */
+  TRY(init_logheader_slots(fd, &l->header), error);
+  pos = lseek(fd, LOG_HEADER_SIZE, SEEK_SET);
   if (pos != LOG_HEADER_SIZE) {
     TRY(SPARKEY_INTERNAL_ERROR, error);
   }
@@ -131,7 +141,13 @@ sparkey_returncode sparkey_logwriter_append(sparkey_logwriter **log_ref, const c
   if (log->header.major_version != LOG_MAJOR_VERSION) {
     TRY(SPARKEY_WRONG_LOG_MAJOR_VERSION, error);
   }
-  if (log->header.minor_version != LOG_MINOR_VERSION) {
+  /*
+   * Both the legacy minor version 0 and the current dual slot minor version 1
+   * can be appended to; an older writer must never silently upgrade the format.
+   * Anything newer than what this build understands is rejected by the loader.
+   */
+  if (log->header.minor_version != LOG_MINOR_VERSION &&
+      log->header.minor_version != LOG_MINOR_VERSION_LEGACY) {
     TRY(SPARKEY_UNSUPPORTED_LOG_MINOR_VERSION, error);
   }
 
@@ -153,6 +169,13 @@ sparkey_returncode sparkey_logwriter_append(sparkey_logwriter **log_ref, const c
     TRY(sparkey_create_returncode(e), error);
   }
   log->fd = fd;
+
+  /*
+   * Minor version 1 logs use the dual shadow slot scheme; older logs keep using
+   * the in place header rewrite so their on-disk format is never upgraded
+   * implicitly.
+   */
+  log->dual_slot = (log->header.minor_version == LOG_MINOR_VERSION);
 
   lseek(fd, log->header.data_end, SEEK_SET);
 
@@ -207,9 +230,19 @@ sparkey_returncode sparkey_logwriter_flush(sparkey_logwriter *log) {
   }
   off_t pos = lseek(log->fd, 0, SEEK_CUR);
   log->header.data_end = pos;
-  lseek(log->fd, 0, SEEK_SET);
-  RETHROW(write_logheader(log->fd, &log->header));
-  lseek(log->fd, pos, SEEK_SET);
+
+  if (log->dual_slot) {
+    /*
+     * All data up to data_end is already on disk. Publish the updated header
+     * atomically into the inactive slot so concurrent readers keep observing a
+     * fully consistent snapshot and never a torn header.
+     */
+    RETHROW(publish_logheader(log->fd, &log->header));
+  } else {
+    lseek(log->fd, 0, SEEK_SET);
+    RETHROW(write_logheader(log->fd, &log->header));
+    lseek(log->fd, pos, SEEK_SET);
+  }
 
   /* Can't build fsync support on lenny */
   /* fsync(log->fd); */
